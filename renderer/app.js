@@ -24,6 +24,18 @@ function collectLocalStorageSnapshot() {
   return result;
 }
 
+// 工作区快照只在 localStorage 真的被写过之后才发：此前每 2 秒无条件把全部键值
+// 序列化一遍过 IPC（折叠、空闲时也一样），主进程再整体 parse / stringify 比对。
+let workspaceDirty = true;
+for (const method of ['setItem', 'removeItem', 'clear']) {
+  const original = Storage.prototype[method];
+  Storage.prototype[method] = function patchedStorageWrite(...args) {
+    if (this === localStorage) workspaceDirty = true;
+    return original.apply(this, args);
+  };
+}
+
+let workspaceReloadPending = false;
 async function hydratePortableWorkspace() {
   if (!window.notchAPI?.loadWorkspaceData) return;
   try {
@@ -39,13 +51,29 @@ async function hydratePortableWorkspace() {
       sessionStorage.setItem('notch-workspace-hydrated', '1');
     }
     if (imported) {
+      // The current editors were initialized before the asynchronous import.
+      // Their unload/visibility handlers must not overwrite recovered values.
+      workspaceReloadPending = true;
       location.reload();
       return;
     }
-    setInterval(() => window.notchAPI.saveWorkspaceData(collectLocalStorageSnapshot()).catch(() => {}), 2000);
+    setInterval(() => {
+      if (!workspaceDirty) return;
+      workspaceDirty = false;
+      window.notchAPI.saveWorkspaceData(collectLocalStorageSnapshot()).catch(() => {
+        workspaceDirty = true; // 没写成功，下一轮重试
+      });
+    }, 2000);
+    // 恢复流程可能整页重载；只有确定不再重载后才接收外部导入。
+    startTodoInbox();
   } catch (error) {}
 }
-hydratePortableWorkspace();
+// Do not interrupt parser-loaded workspace scripts with a recovery navigation.
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', hydratePortableWorkspace, { once: true });
+} else {
+  hydratePortableWorkspace();
+}
 window.notchAPI?.onWorkspaceChanged?.(() => {
   sessionStorage.removeItem('notch-workspace-hydrated');
   window.notchAPI.saveWorkspaceData(collectLocalStorageSnapshot()).finally(() => location.reload());
@@ -110,6 +138,11 @@ if (statusToastAction) {
 }
 
 window.addEventListener('beforeunload', () => dismissStatusToast(true));
+// 应用退出前主进程会来问一次：把还在撤销窗口内的删除立即执行掉，再回执。
+window.notchAPI?.onFlushPending?.(() => {
+  dismissStatusToast(true);
+  window.notchAPI.flushDone();
+});
 
 function loadData() {
   try {
@@ -239,18 +272,20 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+const todoDeadlineFormat = new Intl.DateTimeFormat('zh-CN', {
+  month: 'numeric',
+  day: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+});
+
 function todoItemHtml(priority, item) {
   const doneClass = item.done ? ' done' : '';
   const selectedClass = todoSelections[priority]?.has(item.id) ? ' multi-selected' : '';
   const safeId = escapeHtml(item.id);
   const safeText = escapeHtml(item.text);
   const deadline = Number.isFinite(Date.parse(String(item.deadline || '')))
-    ? new Intl.DateTimeFormat('zh-CN', {
-      month: 'numeric',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    }).format(new Date(item.deadline))
+    ? todoDeadlineFormat.format(new Date(item.deadline))
     : '';
   const toggleLabel = item.done ? `恢复未完成：${safeText}` : `标记完成：${safeText}`;
   const battery = window.NotchDomain.todoTimeBattery(item, Date.now());
@@ -340,7 +375,24 @@ function renderAll() {
   });
 }
 
-setInterval(() => PRIORITIES.forEach(renderList), 60_000);
+// 每分钟刷新一次剩余时间。折叠时没人看，推迟到下次展开；
+// 正在列表里输入（行内改名）时也不重建，否则 innerHTML 会把输入中的文字冲掉。
+let todoListsStale = false;
+function refreshTodoListsForClock() {
+  const editing = document.activeElement
+    && document.activeElement.closest('.todo-list')
+    && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName);
+  if (!isExpanded || editing) {
+    todoListsStale = true;
+    return;
+  }
+  todoListsStale = false;
+  PRIORITIES.forEach(renderList);
+}
+setInterval(refreshTodoListsForClock, 60_000);
+document.addEventListener('notch:modechange', (event) => {
+  if (event.detail?.expanded && todoListsStale) refreshTodoListsForClock();
+});
 
 // 渲染重建 innerHTML 后，给指定条目挂一次性动画类；动画结束即卸载，不污染后续渲染
 function flashItemClass(priority, id, cls) {
@@ -462,8 +514,22 @@ const PANEL_MOTION_FALLBACK_MS = 440;
 const OPENING_SETTLE_MS = 360;
 const HEAVY_LOAD_AFTER_OPEN_MS = 360;
 
+// 展开 / 收起的状态机每一步都要等一帧。窗口被系统判定为不可见（被遮挡、屏幕休眠、
+// 无人值守的构建机）时浏览器会暂停动画帧，此前状态机就永远停在半路（例如一直是 expanded closing）。
+// 正常情况下帧在十几毫秒内到来，行为不变；帧迟迟不来时由定时器兜底继续往下走。
+const ANIMATION_FRAME_FALLBACK_MS = 120;
 function nextAnimationFrame() {
-  return new Promise((resolve) => requestAnimationFrame(resolve));
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, ANIMATION_FRAME_FALLBACK_MS);
+    requestAnimationFrame(finish);
+  });
 }
 
 function waitForPanelMotion() {
@@ -543,9 +609,14 @@ async function setMode(expanded) {
   isExpanded = expanded;
   try {
     if (expanded) {
-      // 每次召回都从首页建立空间记忆；上次停留的工具页不影响下一次展开。
-      if (activeTab !== 'home') await setActiveTab('home');
-      else applyTabDom('home');
+      // 每次召回使用设置中的默认页，不沿用上次收起时的停留页。
+      _justExpanded = true;
+      setTimeout(() => {
+        _justExpanded = false;
+      }, OPENING_SETTLE_MS);
+      const openingTab = window.NotchDomain.resolveDefaultPanelTab(defaultOpenTab, TABS);
+      if (activeTab !== openingTab) await setActiveTab(openingTab);
+      else applyTabDom(openingTab);
       syncPanelAccessibility(true);
       app.classList.remove('collapsed', 'closing');
       app.classList.add('opening');
@@ -562,12 +633,6 @@ async function setMode(expanded) {
       app.classList.add('expanded');
       // 展开后面板从隐藏变为可见，tab 尺寸此时才可量，校准激活胶囊位置
       requestAnimationFrame(() => requestAnimationFrame(positionIndicator));
-      // 标记"刚从折叠展开"——setActiveTab 会把图片等重活延后到动画落定后再跑。
-      // 360ms 覆盖岛体 340ms 形变并留一帧余量，过后让切 Tab 恢复即时加载。
-      _justExpanded = true;
-      setTimeout(() => {
-        _justExpanded = false;
-      }, OPENING_SETTLE_MS);
       setTimeout(() => {
         if (!isExpanded) return;
         if (activeTab === 'clip') renderClipList();
@@ -647,6 +712,17 @@ panel.addEventListener('click', (e) => {
 // Escape 不会原生到达页面（被浏览器层吞掉），由主进程 before-input-event 转发
 if (window.notchAPI && typeof window.notchAPI.onEscape === 'function') {
   window.notchAPI.onEscape(() => {
+    // 先关最上层的浮层。此前 Esc 直接落到「失焦 → 收起整个面板」，
+    // 浮层本身没关，下次展开时它还开着。
+    if (todoEditorContext) {
+      closeTodoEditor();
+      return;
+    }
+    const overlay = document.getElementById('transcription-settings-backdrop');
+    if (overlay && !overlay.hidden) {
+      document.dispatchEvent(new CustomEvent('notch:close-overlays'));
+      return;
+    }
     const el = document.activeElement;
     if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {
       el.blur();
@@ -719,6 +795,7 @@ const tabIndicator = document.getElementById('tab-indicator');
 const collapseBtn = document.getElementById('collapse-btn');
 
 let activeTab = 'home';
+let defaultOpenTab = 'home';
 
 function applyFeatureSettings(settings) {
   const features = { ...(settings && settings.features || {}), home: true, settings: true };
@@ -730,6 +807,7 @@ function applyFeatureSettings(settings) {
     button.setAttribute('aria-hidden', String(!enabled));
   });
   TABS = window.NotchDomain.visiblePanelTabs(ALL_TABS, features);
+  defaultOpenTab = window.NotchDomain.resolveDefaultPanelTab(settings?.defaultTab, TABS);
   tabButtons = Array.from(document.querySelectorAll('.tab:not([hidden])'));
   tabButtons.forEach((button) => button.classList.remove('tab-split-start'));
   document.getElementById('tabs')?.classList.toggle('is-split', tabButtons.length > 4);
@@ -904,6 +982,8 @@ function keyEventToAccelerator(event) {
 
 shortcutRecorder?.addEventListener('keydown', async (event) => {
   if (!shortcutRecorderActive) return;
+  // Tab 留给焦点移动，否则「取消」按钮用键盘到不了。
+  if (event.key === 'Tab') return;
   event.preventDefault();
   event.stopPropagation();
   if (event.key === 'Escape') {
@@ -1083,6 +1163,7 @@ function openTodoEditor(priority, item = null, anchor = null) {
   const now = new Date();
   const addInput = document.querySelector(`.add-row input[data-priority="${priority}"]`);
   const trigger = document.querySelector(`.todo-deadline-trigger[data-deadline-priority="${priority}"]`);
+  if (!item) applyDefaultTodoDeadline(trigger, now);
   const candidate = item && item.deadline ? new Date(item.deadline) : trigger?.dataset.deadline ? new Date(trigger.dataset.deadline) : null;
   const selectedDate = candidate && Number.isFinite(candidate.getTime())
     ? candidate
@@ -1146,12 +1227,20 @@ function applyDefaultTodoDeadline(trigger, now = new Date()) {
   if (!trigger || (trigger.dataset.deadline && trigger.dataset.deadlineSource !== 'default')) return;
   const deadline = window.NotchDomain.defaultTodoDeadline(now);
   if (!deadline) return;
+  if (trigger.dataset.deadline === deadline && trigger.dataset.deadlineSource === 'default') return;
   trigger.dataset.deadline = deadline;
   trigger.dataset.deadlineSource = 'default';
   trigger.querySelector('span').textContent = new Intl.DateTimeFormat('zh-CN', {
     day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
   }).format(new Date(deadline));
   trigger.classList.add('selected');
+}
+
+function resetTodoDraftDeadline(trigger, now = new Date()) {
+  if (!trigger) return;
+  delete trigger.dataset.deadline;
+  delete trigger.dataset.deadlineSource;
+  applyDefaultTodoDeadline(trigger, now);
 }
 
 function refreshDefaultTodoDeadlines(now = new Date()) {
@@ -1170,6 +1259,8 @@ PRIORITIES.forEach((priority) => {
   const submitTodo = () => {
     const value = input.value;
     if (!value.trim()) return;
+    // Sleep or midnight may have passed since the form was rendered.
+    applyDefaultTodoDeadline(deadlineInput);
     if (!deadlineInput || !deadlineInput.dataset.deadline) {
       deadlineInput?.classList.add('invalid');
       openTodoEditor(priority);
@@ -1181,9 +1272,8 @@ PRIORITIES.forEach((priority) => {
       return;
     }
     input.value = '';
-    delete deadlineInput.dataset.deadline;
-    delete deadlineInput.dataset.deadlineSource;
-    applyDefaultTodoDeadline(deadlineInput);
+    if (todoEditorContext?.mode === 'add' && todoEditorContext.priority === priority) closeTodoEditor();
+    resetTodoDraftDeadline(deadlineInput);
     deadlineInput.classList.remove('invalid');
     input.focus({ preventScroll: true });
   };
@@ -1194,6 +1284,7 @@ PRIORITIES.forEach((priority) => {
     if (e.repeat) return;
     submitTodo();
   });
+  input.addEventListener('focus', () => applyDefaultTodoDeadline(deadlineInput));
   deadlineInput?.addEventListener('click', () => openTodoEditor(priority));
 });
 
@@ -1261,49 +1352,155 @@ document.querySelectorAll('.todo-bulk-delete[data-bulk-priority]').forEach((butt
     const priority = button.dataset.bulkPriority;
     const selected = todoSelections[priority];
     if (!selected || !selected.size) return;
-    data[priority] = (data[priority] || []).filter((item) => !selected.has(item.id));
+    const before = data[priority] || [];
+    const removedCount = before.filter((item) => selected.has(item.id)).length;
+    data[priority] = before.filter((item) => !selected.has(item.id));
     selected.clear();
     todoSelectionAnchors[priority] = null;
     saveData(data);
     renderList(priority);
     updateCount(priority);
-    showStatusToast('已删除所选待办');
+    showStatusToast(`已删除 ${removedCount} 项待办`, {
+      actionLabel: '撤销',
+      duration: 5000,
+      onAction: () => {
+        // 撤销窗口内新增的条目要保留：把被删的放回原数组，再补上之后新增的。
+        const known = new Set(before.map((item) => item.id));
+        const addedSince = (data[priority] || []).filter((item) => !known.has(item.id));
+        before.push(...addedSince);
+        data[priority] = before;
+        saveData(data);
+        renderList(priority);
+        updateCount(priority);
+      },
+    });
   });
 });
 
-// ============ 首页 · 时钟·日期 ============
-const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-const clockDateEl = document.getElementById('clock-date');
-const clockHEl = document.getElementById('clock-h');
-const clockMEl = document.getElementById('clock-m');
-const clockSsEl = document.getElementById('clock-ss');
+// ============ 待办 · 常驻跨天刷新 ============
+// Draft dates must not depend on a home clock widget being present or visible.
 let todoDefaultRefreshKey = '';
 
-function pad2(n) {
-  return n < 10 ? '0' + n : String(n);
-}
-
-function tickClock() {
-  if (!clockHEl || !clockMEl) return;
+function tickTodoDefaultDeadlines() {
   const now = new Date();
-  const h = pad2(now.getHours());
-  const m = pad2(now.getMinutes());
-  if (clockHEl.textContent !== h) clockHEl.textContent = h;
-  if (clockMEl.textContent !== m) clockMEl.textContent = m;
-  if (clockSsEl) clockSsEl.textContent = pad2(now.getSeconds());
-  if (clockDateEl) {
-    const dateStr = `${WEEKDAYS[now.getDay()]} · ${now.getMonth() + 1}/${now.getDate()}`;
-    if (clockDateEl.textContent !== dateStr) clockDateEl.textContent = dateStr;
-  }
-  const refreshKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}-${now.getHours() > 23 || (now.getHours() === 23 && now.getMinutes() >= 30)}`;
+  const refreshKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}-${now.getTimezoneOffset()}`;
   if (refreshKey !== todoDefaultRefreshKey) {
     todoDefaultRefreshKey = refreshKey;
     refreshDefaultTodoDeadlines(now);
   }
 }
 
-tickClock();
-setInterval(tickClock, 1000);
+tickTodoDefaultDeadlines();
+setInterval(tickTodoDefaultDeadlines, 1000);
+window.addEventListener('focus', () => refreshDefaultTodoDeadlines());
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) refreshDefaultTodoDeadlines();
+});
+document.addEventListener('notch:modechange', (event) => {
+  if (event.detail?.expanded) refreshDefaultTodoDeadlines();
+});
+document.addEventListener('notch:tabchange', (event) => {
+  if (event.detail?.tab === 'todo') refreshDefaultTodoDeadlines();
+});
+
+// ============ 待办 · 外部导入收件箱 ============
+// 主进程读取 todo-inbox/*.json 后投递到这里；合并只追加，不改动已有待办。
+
+// 导入可能在用户行内改名时到达：重绘列表前后保留输入中的草稿与光标。
+function renderListKeepingDraft(priority, options) {
+  const input = editingTodo?.priority === priority
+    ? document.querySelector(`.todo-item[data-id="${CSS.escape(editingTodo.id)}"] .todo-inline-name`)
+    : null;
+  const draft = input && {
+    value: input.value,
+    focused: document.activeElement === input,
+    start: input.selectionStart,
+    end: input.selectionEnd,
+  };
+  renderList(priority, options);
+  if (!draft) return;
+  const next = document.querySelector(`.todo-item[data-id="${CSS.escape(editingTodo.id)}"] .todo-inline-name`);
+  if (!next) return;
+  next.value = draft.value;
+  if (draft.focused) {
+    next.focus({ preventScroll: true });
+    next.setSelectionRange(draft.start, draft.end);
+  }
+}
+
+function applyTodoInboxImport(message) {
+  const result = window.NotchDomain.mergeTodoImport(data, message.payload, {
+    categories: PRIORITIES,
+    categoryNames: todoCategoryNames,
+    now: Date.now(),
+    sourceId: message.sourceId,
+  });
+  const report = {
+    error: result.error || '',
+    imported: result.imported.map(({ index, category, todo }) => ({
+      index,
+      id: todo.id,
+      category,
+      categoryName: todoCategoryNames[category],
+      text: todo.text,
+      deadline: todo.deadline,
+    })),
+    skipped: result.skipped,
+    warnings: result.warnings,
+  };
+  if (!result.imported.length) return report;
+  const touched = [...new Set(result.imported.map(({ category }) => category))];
+  const previousPositions = Object.fromEntries(touched.map((priority) => [priority, captureTodoPositions(priority)]));
+  // 追加进现有数组而不是整体替换：删除「撤销」的闭包还持有这些数组引用。
+  result.imported.forEach(({ category, todo }) => data[category].push(todo));
+  saveData(data);
+  if (localStorage.getItem(STORAGE_KEY) !== JSON.stringify(data)) {
+    // 本地存储写入失败（如配额已满）：回滚内存，让主进程稍后重试，源文件保留。
+    const addedIds = new Set(result.imported.map(({ todo }) => todo.id));
+    touched.forEach((priority) => {
+      const list = data[priority];
+      for (let index = list.length - 1; index >= 0; index -= 1) {
+        if (addedIds.has(list[index].id)) list.splice(index, 1);
+      }
+    });
+    saveData(data);
+    return { retry: true };
+  }
+  touched.forEach((priority) => {
+    renderListKeepingDraft(priority, { previousPositions: previousPositions[priority] });
+    updateCount(priority);
+  });
+  result.imported.forEach(({ category, todo }) => flashItemClass(category, todo.id, 'enter'));
+  // 不顶掉正在等待「撤销」的提示。
+  if (!statusToastActionHandler) {
+    const skippedText = result.skipped.length ? `，跳过 ${result.skipped.length} 条` : '';
+    showStatusToast(`已导入 ${result.imported.length} 条待办${skippedText}`);
+  }
+  return report;
+}
+
+function startTodoInbox() {
+  if (!window.notchAPI?.onTodoInboxImport || !window.notchAPI?.todoInboxReady) return;
+  window.notchAPI.onTodoInboxImport(async (message) => {
+    if (!message || typeof message.token !== 'string') return;
+    let result;
+    try {
+      result = applyTodoInboxImport(message);
+    } catch (error) {
+      // 意外异常时不归档；稍后重试时稳定 id 会挡住已写入的条目。
+      result = { retry: true };
+    }
+    if (result.imported?.length) {
+      await window.notchAPI.saveWorkspaceData(collectLocalStorageSnapshot()).catch(() => {});
+    }
+    window.notchAPI.completeTodoInbox(message.token, result).catch(() => {});
+  });
+  window.notchAPI.todoInboxReady().catch(() => {});
+}
+
+function pad2(n) {
+  return n < 10 ? '0' + n : String(n);
+}
 
 // ============ 首页 · 番茄钟 ============
 const pomodoroToggle = document.getElementById('pomodoro-toggle');
@@ -2018,6 +2215,7 @@ if (noteInput) {
   const saveNote = () => {
     if (noteTimer) clearTimeout(noteTimer);
     noteTimer = null;
+    if (workspaceReloadPending) return;
     try {
       localStorage.setItem(NOTE_KEY, noteInput.value);
     } catch (e) {
@@ -2027,7 +2225,8 @@ if (noteInput) {
 
   noteInput.addEventListener('input', () => {
     if (!noteInput.value.trim()) localStorage.removeItem(NOTE_ACTIVE_ARCHIVE_KEY);
-    renderNotePreview();
+    // 编辑态下预览是隐藏的，切到预览时会重新渲染；没必要每个按键解析一遍整篇 Markdown。
+    if (notePreview && !notePreview.hidden) renderNotePreview();
     clearTimeout(noteTimer);
     noteTimer = setTimeout(saveNote, 300);
   });
@@ -2213,6 +2412,7 @@ function persistNotesEditor(editor) {
 }
 
 function flushNotesEditorSave() {
+  if (workspaceReloadPending) return;
   if (notesSaveTimer) clearTimeout(notesSaveTimer);
   notesSaveTimer = null;
   const editor = pendingNotesEditor;
@@ -2339,13 +2539,26 @@ notesDetail?.addEventListener('click', (event) => {
   if (!note) return;
   if (action === 'delete-note') {
     const next = notes.filter((item) => item.id !== note.id);
+    const noteIndex = notes.indexOf(note);
+    const wasActive = localStorage.getItem(NOTE_ACTIVE_ARCHIVE_KEY) === note.id;
     localStorage.setItem(NOTE_ARCHIVE_KEY, JSON.stringify(next));
-    if (localStorage.getItem(NOTE_ACTIVE_ARCHIVE_KEY) === note.id) {
-      localStorage.removeItem(NOTE_ACTIVE_ARCHIVE_KEY);
-    }
+    if (wasActive) localStorage.removeItem(NOTE_ACTIVE_ARCHIVE_KEY);
     selectedNoteId = next[0]?.id || '';
     renderNotesLibrary();
-    showStatusToast('笔记已删除');
+    showStatusToast('笔记已删除', {
+      actionLabel: '撤销',
+      duration: 5000,
+      onAction: () => {
+        // 重新读一遍再插回原位，撤销窗口内对其他笔记的修改不会被旧快照覆盖。
+        flushNotesEditorSave();
+        const current = loadNoteArchive().filter((item) => item.id !== note.id);
+        current.splice(Math.min(noteIndex, current.length), 0, note);
+        localStorage.setItem(NOTE_ARCHIVE_KEY, JSON.stringify(current));
+        if (wasActive) localStorage.setItem(NOTE_ACTIVE_ARCHIVE_KEY, note.id);
+        selectedNoteId = note.id;
+        renderNotesLibrary();
+      },
+    });
     return;
   }
 });
@@ -2399,6 +2612,8 @@ const HOME_ORDER_KEY = 'notch-home-order-v3';
 const HOME_SIZES_KEY = 'notch-home-widget-sizes-v2';
 const HOME_HIDDEN_MODULES_KEY = 'notch-home-hidden-modules-v1';
 const HOME_MODULE_REGISTRY = ['music', 'pomodoro', 'recorder', 'windows', 'mirror', 'note', 'commands'];
+const unavailableHomeModules = window.NotchPlatform.capabilities(window.notchAPI?.platform || 'darwin').unavailableHomeModules;
+const effectiveHomeHidden = (hidden) => window.NotchPlatform.effectiveHiddenModules(hidden, HOME_MODULE_REGISTRY, unavailableHomeModules);
 const HOME_ORDER_DEFAULTS = ['music', 'pomodoro', 'windows', 'recorder', 'mirror', 'note', 'commands'];
 const HOME_SIZE_DEFAULTS = {
   music: 'medium',
@@ -2508,6 +2723,7 @@ function saveHiddenHomeModules() {
 if (loadedHomeVisibility.needsRepair) saveHiddenHomeModules();
 
 function resolveValidatedHomeLayout(hiddenIds, order = homeOrder, sizes = homeSizes) {
+  hiddenIds = effectiveHomeHidden(hiddenIds);
   const visibleIds = HOME_MODULE_REGISTRY.filter((id) => !hiddenIds.includes(id));
   const layout = window.NotchDomain.resolveHomeWidgetLayout(order, sizes, hiddenIds, 12, 4);
   return window.NotchDomain.validateHomeWidgetLayout(layout, visibleIds, 12, 4)
@@ -2588,7 +2804,7 @@ function applyHomeLayout(layout, { reason = 'initial' } = {}) {
   const beforeState = reason === 'initial' || reason === 'rollback'
     ? null
     : captureHomeLayoutVisualState();
-  const automaticLayout = !homeLayoutReadOnly && hiddenHomeModules.length > 0;
+  const automaticLayout = !homeLayoutReadOnly && effectiveHomeHidden(hiddenHomeModules).length > 0;
   homeBento.dataset.layoutMode = homeLayoutReadOnly ? 'safe' : automaticLayout ? 'automatic' : 'preferred';
   homeTiles.forEach((tile) => {
     const moduleId = tile.dataset.homeModule;
@@ -2656,12 +2872,13 @@ if (!initialHomeLayout) throw new Error('Default homepage layout validation fail
 applyHomeLayout(initialHomeLayout, { reason: 'initial' });
 
 function visibilitySnapshot() {
-  const effectiveHiddenIds = homeLayoutReadOnly ? [] : hiddenHomeModules;
+  const effectiveHiddenIds = effectiveHomeHidden(homeLayoutReadOnly ? [] : hiddenHomeModules);
   return {
     hiddenIds: [...effectiveHiddenIds],
     visibleIds: HOME_MODULE_REGISTRY.filter((id) => !effectiveHiddenIds.includes(id)),
     storedHiddenIds: [...hiddenHomeModules],
-    automaticLayout: !homeLayoutReadOnly && hiddenHomeModules.length > 0,
+    automaticLayout: !homeLayoutReadOnly && effectiveHiddenIds.length > 0,
+    unavailableIds: [...unavailableHomeModules],
     readOnly: homeLayoutReadOnly,
     persisted: homeVisibilityPersisted,
   };
@@ -2669,6 +2886,11 @@ function visibilitySnapshot() {
 
 function setHomeModuleVisible(moduleId, visible) {
   const current = [...hiddenHomeModules];
+  if (unavailableHomeModules.includes(moduleId)) return { ok: false, changed: false, error: 'unsupported', hiddenIds: current, persisted: homeVisibilityPersisted };
+  const currentlyVisible = visibilitySnapshot().visibleIds;
+  if (!visible && currentlyVisible.includes(moduleId) && currentlyVisible.length === 1) {
+    return { ok: false, changed: false, error: 'at_least_one_required', hiddenIds: current, persisted: homeVisibilityPersisted };
+  }
   if (homeLayoutReadOnly) {
     return { ok: false, changed: false, error: 'layout_read_only', hiddenIds: current, persisted: homeVisibilityPersisted };
   }
@@ -2795,7 +3017,7 @@ if (homeBento) {
     if (!sizeButton) return;
     event.preventDefault();
     event.stopPropagation();
-    if (hiddenHomeModules.length > 0 || homeLayoutReadOnly) return;
+    if (effectiveHomeHidden(hiddenHomeModules).length > 0 || homeLayoutReadOnly) return;
     const moduleId = sizeButton.dataset.widgetSizeCycle;
     const sequence = ['mini', 'small', 'medium', 'large'];
     const current = homeSizes[moduleId] || HOME_SIZE_DEFAULTS[moduleId];
@@ -2919,7 +3141,10 @@ let mirrorLastTrailAt = 0;
 let mirrorWaterRipples = [];
 let mirrorStream = null;
 let mirrorStarting = false;
+let mirrorSession = 0;
 let mirrorZoom = 1;
+// 虚拟摄像头宿主没开时 getUserMedia 照样成功但永远不出帧，play() 会一直挂起。
+const MIRROR_FIRST_FRAME_TIMEOUT_MS = 3000;
 
 function replayMirrorPixelReveal() {
   if (!mirrorPixelReveal || !homeMirror || activeTab !== 'home') return;
@@ -2994,6 +3219,7 @@ function setMirrorZoom(value) {
 }
 
 function stopMirror() {
+  mirrorSession += 1;
   if (mirrorStream) {
     mirrorStream.getTracks().forEach((track) => track.stop());
     mirrorStream = null;
@@ -3020,8 +3246,50 @@ function stopMirror() {
   mirrorStage?.removeAttribute('aria-busy');
 }
 
+function isMirrorSessionActive(session) {
+  return session === mirrorSession && mirrorStarting && isExpanded && activeTab === 'home';
+}
+
+// 在镜子上试一个摄像头，首帧超时就释放它，交给下一个候选。
+async function openMirrorCamera(deviceId, session) {
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        ...(deviceId ? { deviceId: { exact: deviceId } } : { facingMode: 'user' }),
+        width: { ideal: 1280 },
+        height: { ideal: 1280 },
+      },
+    });
+  } catch (error) {
+    if (error?.name === 'NotAllowedError') throw error;
+    return false;
+  }
+  if (!isMirrorSessionActive(session)) {
+    stream.getTracks().forEach((track) => track.stop());
+    return false;
+  }
+  mirrorStream = stream;
+  mirrorVideo.srcObject = stream;
+  let timer;
+  const playing = await Promise.race([
+    mirrorVideo.play().then(() => true),
+    new Promise((resolve) => { timer = setTimeout(resolve, MIRROR_FIRST_FRAME_TIMEOUT_MS, false); }),
+  ]).finally(() => clearTimeout(timer));
+  if (playing) return true;
+  stream.getTracks().forEach((track) => track.stop());
+  if (mirrorStream === stream) {
+    mirrorStream = null;
+    mirrorVideo.srcObject = null;
+  }
+  return false;
+}
+
 async function startMirror() {
   if (mirrorStarting || mirrorStream || !mirrorVideo) return;
+  const session = ++mirrorSession;
+  let activated = false;
   mirrorStarting = true;
   homeMirror?.classList.add('camera-starting');
   mirrorStage?.setAttribute('aria-busy', 'true');
@@ -3030,37 +3298,39 @@ async function startMirror() {
       ? true
       : await window.notchAPI.ensureCamera();
     if (!permitted) throw new Error('camera_permission_denied');
-    if (!mirrorStarting || !isExpanded || activeTab !== 'home') return;
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: {
-        facingMode: 'user',
-        width: { ideal: 1280 },
-        height: { ideal: 1280 },
-      },
-    });
-    if (!isExpanded || activeTab !== 'home' || !mirrorStarting) {
-      stream.getTracks().forEach((track) => track.stop());
-      return;
+    if (!isMirrorSessionActive(session)) return;
+    const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+    const candidates = window.NotchDomain.rankMirrorCameras(devices);
+    let live = false;
+    for (const deviceId of candidates.length ? candidates : [null]) {
+      if (!isMirrorSessionActive(session)) return;
+      live = await openMirrorCamera(deviceId, session);
+      if (live) break;
     }
-    mirrorStream = stream;
-    mirrorVideo.srcObject = stream;
-    await mirrorVideo.play();
+    if (!isMirrorSessionActive(session)) return;
+    if (!live) throw new Error('camera_no_frames');
     setMirrorZoom(1);
     homeMirror?.classList.remove('liquid-active');
     homeMirror?.classList.add('live');
     mirrorStage?.setAttribute('aria-label', '关闭实时镜子');
     mirrorStage?.setAttribute('aria-pressed', 'true');
+    activated = true;
   } catch (error) {
+    // 会话号变了说明用户已收起 / 切走 / 再点关闭，被打断的 play() 不算失败。
+    if (session !== mirrorSession) return;
     stopMirror();
     const denied = error && (
       error.name === 'NotAllowedError' || error.message === 'camera_permission_denied'
     );
     showStatusToast(denied ? '需要摄像头权限才能打开镜子' : '暂时无法打开摄像头');
   } finally {
-    mirrorStarting = false;
-    homeMirror?.classList.remove('camera-starting');
-    mirrorStage?.removeAttribute('aria-busy');
+    if (session === mirrorSession) {
+      mirrorStarting = false;
+      homeMirror?.classList.remove('camera-starting');
+      mirrorStage?.removeAttribute('aria-busy');
+      // 中途离开首页却没走 stopMirror 时，不能把已打开的摄像头留在后台。
+      if (!activated && mirrorStream) stopMirror();
+    }
   }
 }
 

@@ -4,12 +4,27 @@ const os = require('node:os');
 const path = require('node:path');
 const { app, BrowserWindow } = require('electron');
 
-const isolatedUserData = fs.mkdtempSync(path.join(os.tmpdir(), 'to-do-panel-electron-test-'));
+const isolatedUserData = process.env.TODO_TEST_USER_DATA || fs.mkdtempSync(path.join(os.tmpdir(), 'to-do-panel-electron-test-'));
 app.setPath('userData', isolatedUserData);
-app.once('will-quit', () => fs.rmSync(isolatedUserData, { recursive: true, force: true }));
+// 托管的 macOS 构建机上测试窗口可能被判定为「被遮挡 / 不可见」，Chromium 随即暂停 requestAnimationFrame，
+// 而展开与收起都要等动画帧——表现为收起停在 expanded closing、或展开永远等不到 expanded。
+// 窗口选项里的 backgroundThrottling: false 在新镜像上不足以阻止这一点，这里在进程级别关掉遮挡检测与后台降频。
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+function diagnostic(message) {
+  console.log(message);
+  if (process.env.TODO_TEST_LOG) fs.appendFileSync(process.env.TODO_TEST_LOG, `${message}\n`);
+}
+process.on('uncaughtException', (error) => { diagnostic(error.stack); app.exit(1); });
+// Windows keeps Chromium's files locked until process exit. The parent test runner
+// cleans up the isolated profile after the child has exited, never in will-quit.
 
 async function main() {
+  diagnostic('Renderer test: waiting for Electron');
   await app.whenReady();
+  diagnostic('Renderer test: Electron ready');
   const window = new BrowserWindow({
     width: 200,
     height: 38,
@@ -25,6 +40,7 @@ async function main() {
 
   try {
     await window.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
+    diagnostic('Renderer test: page loaded');
     const freshProfileClipboardState = await window.webContents.executeJavaScript(`
       (() => ({
         history: localStorage.getItem('notch-clip-history'),
@@ -159,8 +175,24 @@ async function main() {
           }
           return false;
         };
+        // 诊断：记录等待期间实际跑了多少动画帧、用了多久，失败时能分清「帧被暂停」与「逻辑卡住」。
+        let frames = 0;
+        let counting = true;
+        const countFrame = () => { frames += 1; if (counting) requestAnimationFrame(countFrame); };
+        requestAnimationFrame(countFrame);
+        const classBefore = document.getElementById('app').className;
+        const startedAt = performance.now();
         document.getElementById('notch').click();
         const opened = await waitForClass('expanded');
+        counting = false;
+        const openDiagnostics = {
+          classBefore,
+          classAfter: document.getElementById('app').className,
+          frames,
+          elapsedMs: Math.round(performance.now() - startedAt),
+          visibility: document.visibilityState,
+          focused: document.hasFocus(),
+        };
         const todoButton = document.getElementById('tab-button-todo');
         const rect = todoButton.getBoundingClientRect();
         const hitTarget = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
@@ -176,13 +208,14 @@ async function main() {
         const collapsedBySpace = await waitForClass('collapsed');
         return {
           opened,
+          openDiagnostics,
           todoActivated,
           tabHit: Boolean(hitTarget?.closest('#tab-button-todo')),
           collapsedBySpace,
         };
       })()
     `);
-    assert.equal(topbarTabAndSpaceToggle.opened, true);
+    assert.equal(topbarTabAndSpaceToggle.opened, true, `收起后再次点击刘海必须展开；${JSON.stringify(topbarTabAndSpaceToggle.openDiagnostics)}`);
     assert.equal(topbarTabAndSpaceToggle.tabHit, true, '空白穿透不得破坏真实 Tab 的点击命中');
     assert.equal(topbarTabAndSpaceToggle.todoActivated, true, '真实 Tab 点击必须继续切换页面');
     assert.equal(topbarTabAndSpaceToggle.collapsedBySpace, true, '展开后 Space 必须继续收起');
@@ -210,6 +243,11 @@ async function main() {
             features: document.querySelectorAll('[data-settings-feature]').length,
             homeModules: document.querySelectorAll('[data-settings-home-module]').length,
             shortcut: Boolean(document.getElementById('settings-shortcut-change')),
+            defaultTab: {
+              exists: Boolean(document.getElementById('settings-default-tab')),
+              value: document.getElementById('settings-default-tab')?.value,
+              options: document.getElementById('settings-default-tab')?.options.length,
+            },
             workspace: Boolean(document.getElementById('settings-workspace-choose')),
             autoLaunch: Boolean(document.getElementById('settings-auto-launch')),
           });
@@ -229,9 +267,45 @@ async function main() {
       features: 6,
       homeModules: 7,
       shortcut: true,
+      defaultTab: { exists: true, value: 'home', options: 8 },
       workspace: true,
       autoLaunch: true,
     });
+
+    const defaultTabOpening = await window.webContents.executeJavaScript(`
+      (async () => {
+        const appSurface = document.getElementById('app');
+        const features = {
+          home: true,
+          todo: true,
+          notes: true,
+          links: true,
+          recordings: true,
+          credentials: true,
+          clip: false,
+        };
+        appSurface.classList.remove('expanded', 'opening', 'closing');
+        appSurface.classList.add('collapsed');
+        applyFeatureSettings({ features, defaultTab: 'todo' });
+        await setMode(true);
+        const preferredOpened = document.getElementById('tab-todo').classList.contains('active');
+        await setMode(false);
+
+        applyFeatureSettings({ features: { ...features, todo: false }, defaultTab: 'todo' });
+        await setMode(true);
+        const result = {
+          preferredOpened,
+          hiddenPreferenceFallsBackHome: document.getElementById('tab-home').classList.contains('active'),
+        };
+        await setMode(false);
+        applyFeatureSettings({ features, defaultTab: 'home' });
+        return result;
+      })()
+    `);
+    assert.deepEqual(defaultTabOpening, {
+      preferredOpened: true,
+      hiddenPreferenceFallsBackHome: true,
+    }, '每次展开应进入设置的默认页，不可见的默认页应回退到首页');
 
     const credentialSelectionAudit = await window.webContents.executeJavaScript(`
       (async () => {
@@ -295,6 +369,128 @@ async function main() {
       clearedState: { card: false, deleteHidden: true, editing: false },
     }, '密钥批量删除应与搜索框同行，并在取消选中后隐藏');
 
+    const recordingPermissionConcurrency = await window.webContents.executeJavaScript(`
+      (async () => {
+        const originalApi = window.notchAPI;
+        const originalMediaRecorder = window.MediaRecorder;
+        const originalGetUserMedia = navigator.mediaDevices.getUserMedia;
+        const waitFor = async (predicate, label, timeout = 2000) => {
+          const startedAt = Date.now();
+          while (!predicate()) {
+            if (Date.now() - startedAt > timeout) throw new Error('timeout: ' + label);
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+        };
+        let releasePermission;
+        let permissionRequests = 0;
+        let streamRequests = 0;
+        let recorderStarts = 0;
+        const track = {
+          readyState: 'live',
+          addEventListener() {},
+          stop() {},
+        };
+        const stream = {
+          getAudioTracks: () => [track],
+          getTracks: () => [track],
+        };
+        class FakeMediaRecorder {
+          static isTypeSupported() { return true; }
+          constructor() { this.mimeType = 'audio/webm'; }
+          start() { recorderStarts += 1; }
+          pause() {}
+          resume() {}
+          stop() { queueMicrotask(() => this.onstop?.()); }
+        }
+        try {
+          window.MediaRecorder = FakeMediaRecorder;
+          navigator.mediaDevices.getUserMedia = async () => {
+            streamRequests += 1;
+            return stream;
+          };
+          window.notchAPI = {
+            ...originalApi,
+            ensureMicrophone: () => {
+              permissionRequests += 1;
+              return new Promise((resolve) => { releasePermission = resolve; });
+            },
+          };
+          document.getElementById('tab-button-recordings').click();
+          document.getElementById('record-start').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+          document.getElementById('recording-new').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+          await waitFor(() => (
+            permissionRequests === 1
+            && document.getElementById('record-start').disabled
+            && document.getElementById('recording-new').disabled
+            && document.getElementById('home-live-transcript').textContent === '等待确认麦克风权限…'
+          ), 'permission pending UI');
+          const pending = {
+            permissionRequests,
+            streamRequests,
+            recorderStarts,
+            startDisabled: document.getElementById('record-start').disabled,
+            newDisabled: document.getElementById('recording-new').disabled,
+            feedback: document.getElementById('home-live-transcript').textContent,
+            drafts: document.querySelectorAll('.recording-item.is-live').length,
+          };
+          releasePermission(true);
+          await waitFor(() => (
+            recorderStarts === 1
+            && window.NotchWorkspace.isRecordingActive()
+            && document.querySelectorAll('.recording-item.is-live').length === 1
+          ), 'recording start');
+          const started = {
+            permissionRequests,
+            streamRequests,
+            recorderStarts,
+            drafts: document.querySelectorAll('.recording-item.is-live').length,
+            active: window.NotchWorkspace.isRecordingActive(),
+          };
+          document.getElementById('record-stop').click();
+          await waitFor(() => (
+            !window.NotchWorkspace.isRecordingActive()
+            && document.querySelectorAll('.recording-item.is-live').length === 0
+          ), 'recording cleanup');
+          const cleaned = {
+            drafts: document.querySelectorAll('.recording-item.is-live').length,
+            active: window.NotchWorkspace.isRecordingActive(),
+          };
+          return { pending, started, cleaned };
+        } finally {
+          if (window.NotchWorkspace.isRecordingActive()) {
+            document.getElementById('record-stop').click();
+            await waitFor(() => !window.NotchWorkspace.isRecordingActive(), 'emergency recording cleanup')
+              .catch(() => {});
+          }
+          window.MediaRecorder = originalMediaRecorder;
+          navigator.mediaDevices.getUserMedia = originalGetUserMedia;
+          window.notchAPI = originalApi;
+        }
+      })()
+    `);
+    assert.deepEqual(recordingPermissionConcurrency, {
+      pending: {
+        permissionRequests: 1,
+        streamRequests: 0,
+        recorderStarts: 0,
+        startDisabled: true,
+        newDisabled: true,
+        feedback: '等待确认麦克风权限…',
+        drafts: 0,
+      },
+      started: {
+        permissionRequests: 1,
+        streamRequests: 1,
+        recorderStarts: 1,
+        drafts: 1,
+        active: true,
+      },
+      cleaned: {
+        drafts: 0,
+        active: false,
+      },
+    }, '权限等待期间的多入口连点只能启动一次录音');
+
     const todoCalendarNavigation = await window.webContents.executeJavaScript(`
       new Promise((resolve) => {
         document.getElementById('tab-button-todo').click();
@@ -341,6 +537,122 @@ async function main() {
       selected: [new Date().getFullYear() + 1, 0, 2],
       expectedYear: new Date().getFullYear() + 1,
     });
+
+    const todoDeadlineReset = await window.webContents.executeJavaScript(`
+      (() => {
+        const priority = 'P0';
+        const input = document.querySelector('.add-row input[data-priority="P0"]');
+        const trigger = document.querySelector('.todo-deadline-trigger[data-deadline-priority="P0"]');
+        const popover = document.getElementById('todo-date-popover');
+        const manuallySelected = trigger.dataset.deadline;
+        const submit = (text) => {
+          input.value = text;
+          input.dispatchEvent(new KeyboardEvent('keydown', {
+            key: 'Enter',
+            code: 'Enter',
+            bubbles: true,
+            cancelable: true,
+          }));
+        };
+
+        submit('deadline-reset-first');
+        const resetDeadline = new Date(trigger.dataset.deadline);
+        const now = new Date();
+        submit('deadline-reset-second');
+
+        const stored = JSON.parse(localStorage.getItem('notch-todo-data'))[priority];
+        const first = stored.find((item) => item.text === 'deadline-reset-first');
+        const second = stored.find((item) => item.text === 'deadline-reset-second');
+        return {
+          firstKeptManualDeadline: first?.deadline === manuallySelected,
+          secondUsedResetDeadline: second?.deadline === trigger.dataset.deadline,
+          resetSource: trigger.dataset.deadlineSource,
+          resetParts: [
+            resetDeadline.getFullYear(),
+            resetDeadline.getMonth(),
+            resetDeadline.getDate(),
+            resetDeadline.getHours(),
+            resetDeadline.getMinutes(),
+          ],
+          todayParts: [now.getFullYear(), now.getMonth(), now.getDate(), 23, 30],
+          popoverHidden: popover.hidden,
+        };
+      })()
+    `);
+    assert.equal(todoDeadlineReset.firstKeptManualDeadline, true, '当前待办应使用本次手动选择的截止时间');
+    assert.equal(todoDeadlineReset.secondUsedResetDeadline, true, '下一条待办不得沿用上一条的截止时间');
+    assert.equal(todoDeadlineReset.resetSource, 'default');
+    assert.deepEqual(todoDeadlineReset.resetParts, todoDeadlineReset.todayParts, '新建表单应重置为当天 23:30');
+    assert.equal(todoDeadlineReset.popoverHidden, true, '提交后应关闭旧日期选择器');
+
+    const todoRollover = await window.webContents.executeJavaScript(`
+      (async () => {
+        const RealDate = window.Date;
+        let now = new RealDate(2026, 8, 11, 22).getTime();
+        window.Date = class extends RealDate {
+          constructor(...args) { super(...(args.length ? args : [now])); }
+          static now() { return now; }
+        };
+        const triggers = [...document.querySelectorAll('.todo-deadline-trigger[data-deadline-priority]')];
+        const input = document.querySelector('.add-row input[data-priority="P0"]');
+        const trigger = triggers[0];
+        const today = () => new RealDate(new Date().getFullYear(), new Date().getMonth(), new Date().getDate(), 23, 30).toISOString();
+        const stale = () => triggers.forEach(t => resetTodoDraftDeadline(t, new RealDate(2026, 8, 11, 22)));
+        const submit = (text) => {
+          input.value = text;
+          input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+          return JSON.parse(localStorage.getItem('notch-todo-data')).P0.find(t => t.text === text)?.deadline;
+        };
+        try {
+          stale();
+          // Let the resident timer observe the previous day before crossing midnight.
+          // Otherwise the test's target date may equal the real launch day's cache.
+          await new Promise(resolve => setTimeout(resolve, 1200));
+          now = new RealDate(2026, 8, 12, 9).getTime();
+          // Real timer on the production page: there are no legacy clock DOM nodes.
+          await new Promise(resolve => setTimeout(resolve, 1200));
+          const automatic = triggers.every(t => t.dataset.deadline === today());
+          stale();
+          window.dispatchEvent(new Event('focus'));
+          const wake = triggers.every(t => t.dataset.deadline === today());
+          stale();
+          document.dispatchEvent(new CustomEvent('notch:modechange', { detail: { expanded: true } }));
+          const expand = triggers.every(t => t.dataset.deadline === today());
+          stale();
+          document.dispatchEvent(new CustomEvent('notch:tabchange', { detail: { tab: 'todo' } }));
+          const tab = triggers.every(t => t.dataset.deadline === today());
+          stale();
+          input.dispatchEvent(new Event('focus'));
+          const inputFocus = trigger.dataset.deadline === today();
+          stale();
+          trigger.click();
+          const calendar = document.querySelector('#todo-calendar-grid .selected')?.dataset.day === '12'
+            && trigger.dataset.deadline === today();
+          closeTodoEditor();
+          const submits = [];
+          for (const parts of [[2026, 8, 12, 9], [2027, 0, 1, 0], [2028, 1, 29, 9], [2028, 2, 1, 9], [2028, 2, 1, 23, 50]]) {
+            stale(); now = new RealDate(...parts).getTime();
+            submits.push(submit('rollover-' + parts.join('-')) === today());
+          }
+          const manualDeadline = new RealDate(2028, 2, 5, 18).toISOString();
+          trigger.dataset.deadline = manualDeadline;
+          trigger.dataset.deadlineSource = 'manual';
+          window.dispatchEvent(new Event('focus'));
+          input.dispatchEvent(new Event('focus'));
+          const manual = submit('rollover-manual') === manualDeadline;
+          const resetAfterManual = trigger.dataset.deadline === today() && trigger.dataset.deadlineSource === 'default';
+          return { automatic, wake, expand, tab, inputFocus, calendar, submits, manual, resetAfterManual };
+        } finally {
+          window.Date = RealDate;
+          closeTodoEditor();
+          triggers.forEach(t => resetTodoDraftDeadline(t));
+        }
+      })()
+    `);
+    assert.deepEqual(todoRollover, {
+      automatic: true, wake: true, expand: true, tab: true, inputFocus: true, calendar: true,
+      submits: [true, true, true, true, true], manual: true, resetAfterManual: true,
+    }, '常驻跨天、唤醒和直接提交都应使用当天 23:30；本次手选日期应保留');
 
     await window.webContents.executeJavaScript(`
       window.__measureHomepage = function measureHomepage() {
@@ -883,9 +1195,9 @@ async function main() {
 }
 
 main().then(
-  () => app.quit(),
+  () => { diagnostic('Renderer interaction checks passed'); app.quit(); },
   (error) => {
-    console.error(error);
+    diagnostic(error.stack);
     app.exit(1);
   }
 );

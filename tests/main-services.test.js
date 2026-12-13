@@ -19,16 +19,135 @@ const {
   runOwnedOpenDialog,
   readClipboardObservation,
   screenRecordingProbePolicy,
-  taskNotificationWindowPolicy,
   prepareClipboardImagePayload,
   updateFeaturePreference,
+  normalizeDefaultTabPreference,
+  updateDefaultTabPreference,
   controlSodaMusic,
   sodaShortcutSpec,
   selectTranscriptionSettings,
   createWorkspacePersistenceGate,
   hoverSpacePollingPolicy,
   reduceClipboardObservation,
+  createForegroundMediaPermissionCoordinator,
 } = require('../main-services');
+
+test('media permission prompts temporarily leave the screen-saver window layer', async () => {
+  const events = [];
+  let alwaysOnTop = true;
+  const owner = {
+    isDestroyed: () => false,
+    isVisible: () => true,
+    isAlwaysOnTop: () => alwaysOnTop,
+    setAlwaysOnTop(value, level) {
+      alwaysOnTop = value;
+      events.push(['top', value, level]);
+    },
+    focus: () => events.push(['focus']),
+  };
+
+  const coordinator = createForegroundMediaPermissionCoordinator({
+    activate: () => events.push(['activate']),
+    track: (delta) => events.push(['track', delta]),
+  });
+  const granted = await coordinator.run({
+    owner,
+    request: async () => {
+      events.push(['request', alwaysOnTop]);
+      return true;
+    },
+  });
+
+  assert.equal(granted, true);
+  assert.equal(alwaysOnTop, true);
+  assert.deepEqual(events, [
+    ['track', 1],
+    ['top', false, undefined],
+    ['activate'],
+    ['focus'],
+    ['request', false],
+    ['top', true, 'screen-saver'],
+    ['track', -1],
+  ]);
+});
+
+test('media permission prompts restore the window layer when the system request fails', async () => {
+  let alwaysOnTop = true;
+  const deltas = [];
+  const owner = {
+    isDestroyed: () => false,
+    isVisible: () => true,
+    isAlwaysOnTop: () => alwaysOnTop,
+    setAlwaysOnTop(value) { alwaysOnTop = value; },
+    focus() {},
+  };
+
+  const coordinator = createForegroundMediaPermissionCoordinator({
+    activate() {},
+    track: (delta) => deltas.push(delta),
+  });
+  await assert.rejects(() => coordinator.run({
+    owner,
+    request: async () => { throw new Error('permission service failed'); },
+  }), /permission service failed/);
+
+  assert.equal(alwaysOnTop, true);
+  assert.deepEqual(deltas, [1, -1]);
+});
+
+test('overlapping media prompts stay below system UI until every request settles', async () => {
+  let alwaysOnTop = true;
+  const deltas = [];
+  const releases = [];
+  const owner = {
+    isDestroyed: () => false,
+    isAlwaysOnTop: () => alwaysOnTop,
+    setAlwaysOnTop(value) { alwaysOnTop = value; },
+    focus() {},
+  };
+  const coordinator = createForegroundMediaPermissionCoordinator({
+    activate() {},
+    track: (delta) => deltas.push(delta),
+  });
+  const request = () => new Promise((resolve) => releases.push(resolve));
+
+  const camera = coordinator.run({ owner, request });
+  const microphone = coordinator.run({ owner, request });
+  assert.equal(alwaysOnTop, false);
+  assert.deepEqual(deltas, [1, 1]);
+
+  releases[0](true);
+  assert.equal(await camera, true);
+  assert.equal(alwaysOnTop, false, 'the second system prompt is still awaiting a decision');
+  assert.deepEqual(deltas, [1, 1, -1]);
+
+  releases[1](false);
+  assert.equal(await microphone, false);
+  assert.equal(alwaysOnTop, true);
+  assert.deepEqual(deltas, [1, 1, -1, -1]);
+});
+
+test('a failed window-layer restore still releases the media interaction guard', async () => {
+  const deltas = [];
+  const owner = {
+    isDestroyed: () => false,
+    isAlwaysOnTop: () => true,
+    setAlwaysOnTop(value) {
+      if (value) throw new Error('restore failed');
+    },
+    focus() {},
+  };
+  const coordinator = createForegroundMediaPermissionCoordinator({
+    activate() {},
+    track: (delta) => deltas.push(delta),
+  });
+
+  await assert.rejects(() => coordinator.run({
+    owner,
+    request: async () => true,
+  }), /restore failed/);
+  assert.deepEqual(deltas, [1, -1]);
+});
 
 test('portable workspace persistence skips unchanged snapshots regardless of key order', () => {
   const gate = createWorkspacePersistenceGate();
@@ -291,6 +410,7 @@ test('local Electron windows deny renderer navigation and child windows', () => 
   let windowOpenHandler = null;
   let navigationHandler = null;
   const webContents = {
+    getURL() { return 'file:///app/renderer/index.html'; },
     setWindowOpenHandler(handler) { windowOpenHandler = handler; },
     on(eventName, handler) {
       if (eventName === 'will-navigate') navigationHandler = handler;
@@ -302,6 +422,14 @@ test('local Electron windows deny renderer navigation and child windows', () => 
   let prevented = false;
   navigationHandler({ preventDefault() { prevented = true; } }, 'https://example.com');
   assert.equal(prevented, true);
+  for (const url of ['file:///app/renderer/other.html', 'file:///app/renderer/index.html?other', 'https://example.com']) {
+    let denied = false;
+    navigationHandler({ preventDefault() { denied = true; } }, url);
+    assert.equal(denied, true, `Navigation must remain denied: ${url}`);
+  }
+  let reloadDenied = false;
+  navigationHandler({ preventDefault() { reloadDenied = true; } }, 'file:///app/renderer/index.html');
+  assert.equal(reloadDenied, false, 'Portable workspace recovery may reload only the exact current local page');
 });
 
 test('native file pickers stay attached to the panel and always release the transient guard', async () => {
@@ -397,12 +525,6 @@ test('screen-recording startup checks never touch capture APIs before user conse
   });
 });
 
-test('hidden task notification renderer is disposed after its queue drains', () => {
-  assert.equal(taskNotificationWindowPolicy({ active: true, queueLength: 0 }), 'retain');
-  assert.equal(taskNotificationWindowPolicy({ active: false, queueLength: 1 }), 'retain');
-  assert.equal(taskNotificationWindowPolicy({ active: false, queueLength: 0 }), 'dispose');
-});
-
 test('unchanged PNG clipboard probes reuse source bytes without re-encoding', () => {
   const png = Buffer.from([137, 80, 78, 71, 1, 2, 3]);
   const prepared = prepareClipboardImagePayload('image/png', png, { width: 4096, height: 4096 });
@@ -429,6 +551,20 @@ test('feature preferences only update configurable tabs and keep permanent tabs 
   assert.equal(updateFeaturePreference({ todo: true }, 'settings', false), null);
   assert.equal(updateFeaturePreference({ todo: true }, 'unknown', false), null);
   assert.equal(updateFeaturePreference({ todo: true }, 'todo', 'false'), null);
+});
+
+test('default panel tab accepts visible tabs and falls back to home safely', () => {
+  const features = { todo: true, notes: false, clip: false };
+  assert.equal(normalizeDefaultTabPreference('todo', features), 'todo');
+  assert.equal(normalizeDefaultTabPreference('settings', features), 'settings');
+  assert.equal(normalizeDefaultTabPreference('notes', features), 'home');
+  assert.equal(normalizeDefaultTabPreference('unknown', features), 'home');
+  assert.deepEqual(updateDefaultTabPreference({ features, shortcut: 'Space' }, 'todo'), {
+    features,
+    shortcut: 'Space',
+    defaultTab: 'todo',
+  });
+  assert.equal(updateDefaultTabPreference({ features }, 'notes'), null);
 });
 
 test('first Soda Music play launches the app and starts its restored song', async () => {

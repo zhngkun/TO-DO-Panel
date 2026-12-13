@@ -78,6 +78,60 @@ function cleanTitle(value) {
     .slice(0, 160);
 }
 
+function createForegroundMediaPermissionCoordinator(defaults = {}) {
+  let activeRequests = 0;
+  let layerOwner = null;
+  let restoreAlwaysOnTop = false;
+
+  return {
+    async run({ owner, activate = defaults.activate, track = defaults.track, request }) {
+      if (typeof request !== 'function') throw new TypeError('request must be a function');
+      const updateGuard = typeof track === 'function' ? track : () => {};
+      const targetWindow = owner && typeof owner.isDestroyed === 'function' && !owner.isDestroyed()
+        ? owner
+        : null;
+      const isFirstRequest = activeRequests === 0;
+
+      activeRequests += 1;
+      updateGuard(1);
+      try {
+        // Concurrent camera/microphone requests share one layer lease. Restoring
+        // after the first request would put the panel back above the second TCC prompt.
+        if (isFirstRequest) {
+          layerOwner = targetWindow;
+          restoreAlwaysOnTop = Boolean(
+            targetWindow &&
+            typeof targetWindow.isAlwaysOnTop === 'function' &&
+            targetWindow.isAlwaysOnTop()
+          );
+          if (restoreAlwaysOnTop) targetWindow.setAlwaysOnTop(false);
+        }
+        if (typeof activate === 'function') activate();
+        if (targetWindow && !targetWindow.isDestroyed() && typeof targetWindow.focus === 'function') {
+          targetWindow.focus();
+        }
+        return await request();
+      } finally {
+        activeRequests = Math.max(0, activeRequests - 1);
+        try {
+          if (activeRequests === 0) {
+            const targetToRestore = layerOwner;
+            const shouldRestore = restoreAlwaysOnTop;
+            layerOwner = null;
+            restoreAlwaysOnTop = false;
+            if (shouldRestore && targetToRestore && !targetToRestore.isDestroyed()) {
+              targetToRestore.setAlwaysOnTop(true, 'screen-saver');
+            }
+          }
+        } finally {
+          // Releasing the blur guard must not depend on native window restoration.
+          updateGuard(-1);
+        }
+      }
+    },
+  };
+}
+
 function extractPageTitle(html, fallback) {
   const ogTitle = extractMetaContent(html, 'og:title');
   const titleMatch = String(html || '').match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
@@ -310,7 +364,13 @@ function installLocalWebContentsGuards(webContents) {
     || typeof webContents.setWindowOpenHandler !== 'function'
     || typeof webContents.on !== 'function') return false;
   webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  webContents.on('will-navigate', (event) => event.preventDefault());
+  webContents.on('will-navigate', (event, url) => {
+    // Recovery reloads this same trusted local document. Never allow a different
+    // file, query string, external origin or a reload of a non-local document.
+    const current = webContents.getURL?.();
+    if (typeof current === 'string' && current.startsWith('file:') && url === current) return;
+    event.preventDefault();
+  });
   return true;
 }
 
@@ -376,12 +436,6 @@ function screenRecordingProbePolicy(status) {
   return { hasAccess: true, inspectWindowTitles: false };
 }
 
-function taskNotificationWindowPolicy(state) {
-  const active = Boolean(state && state.active);
-  const queueLength = Math.max(0, Number(state && state.queueLength) || 0);
-  return !active && queueLength === 0 ? 'dispose' : 'retain';
-}
-
 function reduceClipboardObservation(state, observation, options = {}) {
   const previous = state && typeof state === 'object' && !Array.isArray(state) ? state : {};
   const current = observation && typeof observation === 'object' && !Array.isArray(observation)
@@ -437,6 +491,85 @@ function createWorkspacePersistenceGate() {
   };
 }
 
+// ============ 待办导入收件箱（todo-inbox） ============
+// 只接收顶层 *.json；点文件留给脚本写临时文件，*.report.json 是本应用写出的报告。
+function isTodoInboxCandidate(name) {
+  const value = String(name || '');
+  return /\.json$/i.test(value) && !value.startsWith('.') && !/\.report\.json$/i.test(value);
+}
+
+function parseTodoInboxBuffer(buffer) {
+  if (!Buffer.isBuffer(buffer)) return { ok: false, hash: null, error: '无法读取文件' };
+  const hash = crypto.createHash('sha256').update(buffer).digest('hex');
+  const text = buffer.toString('utf8').replace(/^﻿/, '');
+  if (!text.trim()) return { ok: false, hash, error: '文件为空' };
+  try {
+    return { ok: true, hash, payload: JSON.parse(text) };
+  } catch (error) {
+    return { ok: false, hash, error: `JSON 解析失败：${String(error && error.message || error).slice(0, 200)}` };
+  }
+}
+
+function todoInboxArchiveNames(fileName, now = new Date(), exists = () => false) {
+  const base = path.basename(String(fileName || '')).replace(/\.json$/i, '') || 'todos';
+  const date = now instanceof Date && Number.isFinite(now.getTime()) ? now : new Date();
+  const pad = (value, size = 2) => String(value).padStart(size, '0');
+  const stamp = `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}`
+    + `-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}-${pad(date.getMilliseconds(), 3)}`;
+  for (let attempt = 0; attempt < 1000; attempt += 1) {
+    const stem = `${stamp}-${base}${attempt ? `-${attempt}` : ''}`;
+    const names = { archive: `${stem}.json`, report: `${stem}.report.json` };
+    if (!exists(names.archive) && !exists(names.report)) return names;
+  }
+  const stem = `${stamp}-${base}-${crypto.randomUUID()}`;
+  return { archive: `${stem}.json`, report: `${stem}.report.json` };
+}
+
+// 渲染层回传的结果只当数据：逐字段截断，报告体积与内容都有上限。
+function buildTodoInboxReport({ fileName, processedAt = Date.now(), result = null, error = '' } = {}) {
+  const clip = (value, limit) => String(value == null ? '' : value).slice(0, limit);
+  const rows = (value) => (Array.isArray(value) ? value : [])
+    .filter((row) => row && typeof row === 'object')
+    .slice(0, 500);
+  const index = (value) => (Number.isInteger(value) && value >= 0 ? value : null);
+  const source = result && typeof result === 'object' ? result : {};
+  const fileError = clip(error || source.error, 500);
+  const imported = fileError ? [] : rows(source.imported).map((row) => ({
+    index: index(row.index),
+    id: clip(row.id, 128),
+    category: clip(row.category, 8),
+    categoryName: clip(row.categoryName, 24),
+    text: clip(row.text, 80),
+    deadline: clip(row.deadline, 40),
+  }));
+  const skipped = rows(source.skipped).map((row) => ({
+    index: index(row.index),
+    ...(row.id ? { id: clip(row.id, 128) } : {}),
+    reason: clip(row.reason, 300),
+  }));
+  const warnings = fileError ? [] : rows(source.warnings).map((row) => ({
+    index: index(row.index),
+    ...(row.id ? { id: clip(row.id, 128) } : {}),
+    message: clip(row.message, 300),
+  }));
+  let status = 'none';
+  if (fileError) status = 'rejected';
+  else if (imported.length && skipped.length) status = 'partial';
+  else if (imported.length) status = 'imported';
+  const time = new Date(processedAt);
+  return {
+    version: 1,
+    file: clip(path.basename(String(fileName || '')), 255),
+    processedAt: Number.isFinite(time.getTime()) ? time.toISOString() : new Date().toISOString(),
+    status,
+    ...(fileError ? { error: fileError } : {}),
+    summary: { imported: imported.length, skipped: skipped.length, warnings: warnings.length },
+    imported,
+    skipped,
+    warnings,
+  };
+}
+
 function hoverSpacePollingPolicy({ shortcut, visible, mode } = {}) {
   return {
     enabled: shortcut === 'Space' && visible === true && mode === 'collapsed',
@@ -445,11 +578,28 @@ function hoverSpacePollingPolicy({ shortcut, visible, mode } = {}) {
 }
 
 const CONFIGURABLE_FEATURES = new Set(['todo', 'notes', 'links', 'recordings', 'credentials', 'clip']);
+const DEFAULT_PANEL_TABS = new Set(['home', 'todo', 'notes', 'links', 'recordings', 'credentials', 'clip', 'settings']);
 
 function updateFeaturePreference(features, featureId, enabled) {
   if (!CONFIGURABLE_FEATURES.has(featureId) || typeof enabled !== 'boolean') return null;
   const source = features && typeof features === 'object' && !Array.isArray(features) ? features : {};
   return { ...source, [featureId]: enabled, home: true };
+}
+
+function normalizeDefaultTabPreference(defaultTab, features) {
+  if (typeof defaultTab !== 'string' || !DEFAULT_PANEL_TABS.has(defaultTab)) return 'home';
+  if (!['home', 'settings'].includes(defaultTab) && features?.[defaultTab] === false) return 'home';
+  return defaultTab;
+}
+
+function updateDefaultTabPreference(settings, defaultTab) {
+  const source = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
+  const features = source.features && typeof source.features === 'object' && !Array.isArray(source.features)
+    ? source.features
+    : {};
+  const normalized = normalizeDefaultTabPreference(defaultTab, features);
+  if (normalized !== defaultTab) return null;
+  return { ...source, defaultTab: normalized };
 }
 
 // 汽水音乐没有「控制 / 播放」菜单，辅助功能树也读不出窗口与菜单项名，
@@ -526,11 +676,17 @@ module.exports = {
   runOwnedOpenDialog,
   readClipboardObservation,
   screenRecordingProbePolicy,
-  taskNotificationWindowPolicy,
   reduceClipboardObservation,
+  createForegroundMediaPermissionCoordinator,
   createWorkspacePersistenceGate,
+  isTodoInboxCandidate,
+  parseTodoInboxBuffer,
+  todoInboxArchiveNames,
+  buildTodoInboxReport,
   hoverSpacePollingPolicy,
   updateFeaturePreference,
+  normalizeDefaultTabPreference,
+  updateDefaultTabPreference,
   sodaShortcutSpec,
   controlSodaMusic,
 };

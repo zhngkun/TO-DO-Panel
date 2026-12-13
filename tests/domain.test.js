@@ -42,6 +42,7 @@ const {
   filterCredentials,
   credentialRowAction,
   visiblePanelTabs,
+  resolveDefaultPanelTab,
   settingsSummary,
   normalizeNoteArchive,
   filterNotes,
@@ -50,9 +51,40 @@ const {
   applyGeneratedNoteTitle,
   apiCredentialStatuses,
   prependClipboardHistory,
+  createExclusiveAsyncTask,
 } = domain;
 
 const HOME_MODULES = ['music', 'pomodoro', 'recorder', 'windows', 'mirror', 'note', 'commands'];
+
+test('an exclusive async task coalesces repeated starts until the first attempt settles', async () => {
+  let release;
+  let attempts = 0;
+  const pendingStates = [];
+  const task = createExclusiveAsyncTask((pending) => pendingStates.push(pending));
+  const work = () => {
+    attempts += 1;
+    return new Promise((resolve) => { release = resolve; });
+  };
+
+  const first = task.run(work);
+  const second = task.run(work);
+
+  assert.equal(task.isPending(), true);
+  assert.strictEqual(second, first);
+  assert.equal(attempts, 1);
+  assert.deepEqual(pendingStates, [true]);
+
+  release('started');
+  assert.equal(await first, 'started');
+  assert.equal(task.isPending(), false);
+  assert.deepEqual(pendingStates, [true, false]);
+
+  assert.equal(await task.run(async () => {
+    attempts += 1;
+    return 'started-again';
+  }), 'started-again');
+  assert.equal(attempts, 2);
+});
 
 function assertExactHomeCover(layout, expectedIds) {
   assert.ok(layout);
@@ -373,7 +405,7 @@ test('todo deadline uses the calendar month being viewed instead of the current 
   assert.equal(calendarDeadline({ year: 2027, month: 1, day: 29, hour: 23, minute: 30 }), null);
 });
 
-test('default todo deadline follows the current local day across midnight and month boundaries', () => {
+test('default todo deadline stays on the current local day, including after 23:30', () => {
   const daytime = new Date(2026, 7, 28, 9, 15, 0, 0);
   const sameDayDeadline = new Date(defaultTodoDeadline(daytime));
   assert.deepEqual([
@@ -385,14 +417,14 @@ test('default todo deadline follows the current local day across midnight and mo
   ], [2026, 7, 28, 23, 30]);
 
   const afterCutoff = new Date(2026, 7, 31, 23, 31, 0, 0);
-  const nextDayDeadline = new Date(defaultTodoDeadline(afterCutoff));
+  const sameDayAfterCutoff = new Date(defaultTodoDeadline(afterCutoff));
   assert.deepEqual([
-    nextDayDeadline.getFullYear(),
-    nextDayDeadline.getMonth(),
-    nextDayDeadline.getDate(),
-    nextDayDeadline.getHours(),
-    nextDayDeadline.getMinutes(),
-  ], [2026, 8, 1, 23, 30]);
+    sameDayAfterCutoff.getFullYear(),
+    sameDayAfterCutoff.getMonth(),
+    sameDayAfterCutoff.getDate(),
+    sameDayAfterCutoff.getHours(),
+    sameDayAfterCutoff.getMinutes(),
+  ], [2026, 7, 31, 23, 30]);
 });
 
 test('todos sort unfinished by DDL and creation time with completed items last', () => {
@@ -445,6 +477,12 @@ test('settings stays at the far right when optional tabs are hidden', () => {
   }), ['home', 'settings']);
 });
 
+test('default panel tab uses the preference only while that tab is visible', () => {
+  assert.equal(resolveDefaultPanelTab('todo', ['home', 'todo', 'settings']), 'todo');
+  assert.equal(resolveDefaultPanelTab('todo', ['home', 'settings']), 'home');
+  assert.equal(resolveDefaultPanelTab('unknown', ['home', 'settings']), 'home');
+});
+
 test('settings summary combines safe API status with local device settings', () => {
   assert.equal(typeof settingsSummary, 'function', 'settingsSummary must exist');
   assert.deepEqual(settingsSummary({
@@ -453,6 +491,7 @@ test('settings summary combines safe API status with local device settings', () 
     transcription: { configured: true, llmConfigured: false },
   }), {
     shortcut: 'Command+Shift+P',
+    defaultTab: 'home',
     autoLaunch: true,
     workspacePath: '/Users/test/Panel',
     workspaceLabel: '自定义文件夹',
@@ -766,6 +805,23 @@ test('mirror pinch zooms only a live camera and stays within safe bounds', () =>
   assert.equal(domain.adjustMirrorZoom?.(1, -100), 1.2);
   assert.equal(domain.adjustMirrorZoom?.(1, 100), 1);
   assert.equal(domain.adjustMirrorZoom?.(2.55, -100), 2.6);
+});
+
+test('mirror prefers the built-in camera and tries virtual cameras last', () => {
+  const camera = (deviceId, label) => ({ kind: 'videoinput', deviceId, label });
+  assert.deepEqual(domain.rankMirrorCameras([
+    camera('filteronme', 'Filteronme Camera'),
+    { kind: 'audioinput', deviceId: 'mic', label: 'MacBook Pro麦克风' },
+    camera('iphone', '“iPhone 15 Pro Max ”的相机'),
+    camera('obs', 'OBS Virtual Camera'),
+    camera('usb', 'Logitech BRIO'),
+    camera('shangjing', '尚镜 (竖屏)'),
+    camera('builtin', 'MacBook Pro的相机 (0000:0001)'),
+  ]), ['builtin', 'usb', 'iphone', 'filteronme', 'obs', 'shangjing']);
+  // 权限未授予时标签为空，保持系统枚举顺序
+  assert.deepEqual(domain.rankMirrorCameras([camera('a', ''), camera('b', '')]), ['a', 'b']);
+  assert.deepEqual(domain.rankMirrorCameras([camera('', 'FaceTime HD Camera')]), []);
+  assert.deepEqual(domain.rankMirrorCameras(null), []);
 });
 
 test('todo time battery reports the remaining share with exact color boundaries', () => {

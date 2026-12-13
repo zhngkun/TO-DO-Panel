@@ -8,6 +8,7 @@ function subscribe(channel, handler) {
 }
 
 contextBridge.exposeInMainWorld('notchAPI', {
+  platform: process.platform,
   setMode: (mode) => ipcRenderer.invoke('window:set-mode', mode),
   beginCollapse: () => ipcRenderer.invoke('window:begin-collapse'),
   setTab: (tab) => ipcRenderer.invoke('window:set-tab', tab),
@@ -18,6 +19,8 @@ contextBridge.exposeInMainWorld('notchAPI', {
   openPrivacySettings: (pane) => ipcRenderer.invoke('shell:open-privacy-settings', pane),
   getMusicStatus: () => ipcRenderer.invoke('music:status'),
   controlMusic: (action) => ipcRenderer.invoke('music:control', action),
+  chooseMusicPlayer: () => ipcRenderer.invoke('music:choose'),
+  onMusicChanged: (cb) => subscribe('music:changed', () => cb()),
   inspectLink: (url) => ipcRenderer.invoke('links:inspect', url),
   listWindows: () => ipcRenderer.invoke('windows:list'),
   focusWindow: (windowId) => ipcRenderer.invoke('windows:focus', windowId),
@@ -42,10 +45,13 @@ contextBridge.exposeInMainWorld('notchAPI', {
   notifyPomodoro: (minutes) => ipcRenderer.invoke('pomodoro:notify', minutes),
   onTodoReminder: (cb) => subscribe('todo:reminded', (event, payload) => cb(payload)),
   onEscape: (cb) => subscribe('key:escape', () => cb()),
+  onFlushPending: (cb) => subscribe('app:flush-pending', () => cb()),
+  flushDone: () => ipcRenderer.send('app:flush-done'),
   onToggleShortcut: (cb) => subscribe('shortcut:toggle-panel', () => cb()),
   getHoverSpaceStatus: () => ipcRenderer.invoke('shortcut:hover-space-status'),
   getAppSettings: () => ipcRenderer.invoke('settings:get'),
   setFeature: (featureId, enabled) => ipcRenderer.invoke('settings:set-feature', { featureId, enabled }),
+  setDefaultTab: (tab) => ipcRenderer.invoke('settings:set-default-tab', tab),
   setAutoLaunch: (enabled) => ipcRenderer.invoke('settings:set-auto-launch', enabled === true),
   setPanelShortcut: (accelerator) => ipcRenderer.invoke('settings:set-shortcut', accelerator),
   onAppSettingsChanged: (cb) => subscribe('settings:changed', (event, settings) => cb(settings)),
@@ -56,6 +62,9 @@ contextBridge.exposeInMainWorld('notchAPI', {
   openWorkspace: () => ipcRenderer.invoke('workspace:open'),
   chooseWorkspace: () => ipcRenderer.invoke('workspace:choose'),
   onWorkspaceChanged: (cb) => subscribe('workspace:changed', (event, info) => cb(info)),
+  onTodoInboxImport: (cb) => subscribe('todo-inbox:import', (event, message) => cb(message)),
+  todoInboxReady: () => ipcRenderer.invoke('todo-inbox:ready'),
+  completeTodoInbox: (token, result) => ipcRenderer.invoke('todo-inbox:complete', token, result),
   onCollapseRequest: (cb) => subscribe('window:request-collapse', () => cb()),
   getMetrics: () => ipcRenderer.invoke('window:metrics'),
   onMetricsChanged: (cb) =>
